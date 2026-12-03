@@ -45,6 +45,12 @@ export interface Repo {
   saveTemplate(storeId: string, input: TemplateInput, id?: string): Promise<void>
   deleteTemplate(id: string): Promise<void>
   generateRecurring(storeId: string): Promise<number>
+  /** 繰り返しの先の回のタスクを今すぐ作成し、そのIDを返す（既にあればそのID。院長・管理者のみ） */
+  materializeOccurrence(templateId: string, date: string): Promise<string>
+  /** 繰り返し設定を from の前日で終了し、from 以降は next の内容の設定（同じシリーズ）に切り替える */
+  splitTemplate(storeId: string, templateId: string, from: string, next: TemplateInput): Promise<void>
+  /** from 以降の日付で作成済みの繰り返しタスク（削除済みも含む）の (template_id, occurrence_date) */
+  listOccurrenceKeys(storeId: string, from: string): Promise<{ template_id: string; occurrence_date: string }[]>
 
   listActivity(storeId: string, limit: number): Promise<Activity[]>
 

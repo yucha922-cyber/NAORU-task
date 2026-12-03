@@ -1,20 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { TaskItem } from '../components/TaskItem'
-import { TaskSheet } from '../components/TaskSheet'
+import { TaskSheet, type Occurrence } from '../components/TaskSheet'
 import { Empty, Sheet } from '../components/ui'
 import { useApp } from '../lib/app'
 import { useCalendarSync } from '../lib/calendarManager'
 import { isAssignedTo, isStoreWide, showInMine, statusFor } from '../lib/responsibility'
 import { StaffFilter } from '../components/StaffFilter'
-import { addDays, dueState, fmt, todayStr } from '../lib/dates'
+import { addDays, dueState, fmt, labelDate, todayStr } from '../lib/dates'
 import { sortTasks } from '../lib/selectors'
 import { repo } from '../lib/client'
 import { occursOn, TEMPLATES_CHANGED } from '../lib/recurrence'
-import type { TaskTemplate } from '../lib/types'
+import { seriesOf } from '../lib/series'
+import { CATEGORY_LABEL, colorHex, type TaskTemplate } from '../lib/types'
 
 export function CalendarPage() {
-  const { tasks, user, store, isManager, members } = useApp()
+  const { tasks, user, store, isManager, members, memberName, setToast } = useApp()
   const uid = user!.id
   const today = todayStr()
   const [month, setMonth] = useState(today.slice(0, 7))
@@ -25,12 +26,18 @@ export function CalendarPage() {
   const [scope, setScope] = useState<'mine' | 'all' | 'staff'>('mine')
   const [staff, setStaff] = useState('')
   const [templates, setTemplates] = useState<TaskTemplate[]>([])
+  // 作成済み（削除済みを含む）の繰り返しの回。削除した回を予定として出し直さないため
+  const [madeKeys, setMadeKeys] = useState<{ template_id: string; occurrence_date: string }[]>([])
+  const [editOcc, setEditOcc] = useState<Occurrence | null>(null)
   const touch = useRef<{ x: number; y: number } | null>(null)
 
-  // 繰り返しタスクの今後の予定（実際のタスクは前日に自動作成されるため、それまでは予定として表示）
+  // 繰り返しタスクの今後の回（実際のタスクは前日に自動作成。それまでも通常のタスクと同様に表示・編集できる）
   useEffect(() => {
     if (!store) return
-    const load = () => repo.listTemplates(store.id).then(setTemplates).catch(() => {})
+    const load = () => {
+      repo.listTemplates(store.id).then(setTemplates).catch(() => {})
+      repo.listOccurrenceKeys(store.id, todayStr()).then(setMadeKeys).catch(() => {})
+    }
     load()
     window.addEventListener(TEMPLATES_CHANGED, load)
     return () => window.removeEventListener(TEMPLATES_CHANGED, load)
@@ -53,8 +60,9 @@ export function CalendarPage() {
 
   const planned = useMemo(() => {
     const m = new Map<string, TaskTemplate[]>()
-    const generated = new Set(tasks.filter((t) => t.template_id).map((t) => `${t.template_id}:${t.occurrence_date}`))
-    const tomorrow = addDays(today, 1)
+    const series = new Map(templates.map((t) => [t.id, seriesOf(t)]))
+    const key = (templateId: string, date: string | null) => `${series.get(templateId) ?? templateId}:${date}`
+    const generated = new Set([...tasks.filter((t) => t.template_id), ...madeKeys].map((t) => key(t.template_id!, t.occurrence_date)))
     for (const tpl of templates) {
       if (!tpl.active) continue
       const storeWide = tpl.assignment_mode !== 'single' || !tpl.assignee_id
@@ -62,12 +70,12 @@ export function CalendarPage() {
       const forStaff = tpl.assignment_mode === 'everyone' || (tpl.assignment_mode === 'group' ? (tpl.assignee_ids ?? []).includes(staff) : tpl.assignee_id === staff)
       if (scope === 'all' ? !storeWide : scope === 'staff' ? (staff ? !forStaff : false) : !mineTpl) continue
       for (const d of days) {
-        if (d <= tomorrow || generated.has(`${tpl.id}:${d}`) || !occursOn(tpl, d)) continue
+        if (d < today || generated.has(key(tpl.id, d)) || !occursOn(tpl, d)) continue
         m.set(d, [...(m.get(d) ?? []), tpl])
       }
     }
     return m
-  }, [templates, tasks, month, scope, staff, uid, today]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [templates, madeKeys, tasks, month, scope, staff, uid, today]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const shift = (n: number) => { const [y, m] = month.split('-').map(Number); setMonth(fmt(new Date(Date.UTC(y, m - 1 + n, 1, 12))).slice(0, 7)) }
   // 横スワイプで前月・翌月（縦スクロールと区別するため、横方向が大きい場合のみ）
@@ -150,11 +158,25 @@ export function CalendarPage() {
         <div className="space-y-2">
           {selTasks.map((t) => <TaskItem key={t.id} task={t} showAssignee={scope !== 'mine'} />)}
           {selPlanned.map((p) => (
-            <div key={p.id} className="card flex items-center gap-3 border-dashed px-4 py-3 text-sm text-neutral-500">
-              <span aria-hidden>↻</span>
-              <span className="flex-1">{p.title}</span>
-              <span className="text-[11px]">繰り返し予定（前日に自動作成）</span>
-            </div>
+            <button key={p.id} className="card flex w-full items-start gap-3 px-3 py-3 text-left"
+              onClick={() => isManager ? setEditOcc({ template: p, date: sel }) : setToast({ message: '繰り返しタスクの変更は院長・管理者が行えます', tone: 'info' })}>
+              <span className="-m-2 flex h-12 w-12 shrink-0 items-center justify-center" aria-hidden>
+                <span className="h-7 w-7 rounded-full border-2 border-dashed border-neutral-300" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5 text-[15px] leading-snug">
+                  {colorHex(p.color_id) && <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: colorHex(p.color_id)! }} />}
+                  <span>{p.title}</span>
+                </span>
+                <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                  <span className="font-medium text-neutral-500">{labelDate(sel)}{p.due_time && ` ${p.due_time}`}</span>
+                  {p.priority === 'high' && <span className="chip bg-red-50 text-red-600">優先度 高</span>}
+                  {p.category !== 'general' && <span className="chip bg-neutral-100 text-neutral-600">{CATEGORY_LABEL[p.category]}</span>}
+                  <span className="text-neutral-400">↻ 繰り返し</span>
+                  {scope !== 'mine' && <span className="text-neutral-500">{p.assignment_mode === 'everyone' ? '全員' : p.assignment_mode === 'group' ? (p.assignee_ids ?? []).map(memberName).join('・') : p.assignee_id ? memberName(p.assignee_id) : '未割当・誰か1人'}</span>}
+                </span>
+              </span>
+            </button>
           ))}
           {!selTasks.length && !selPlanned.length && <Empty>タスクはありません</Empty>}
         </div>
@@ -162,6 +184,7 @@ export function CalendarPage() {
 
       <GoogleStatus />
       {adding && <TaskSheet defaultDate={sel} onClose={() => setAdding(false)} />}
+      {editOcc && <TaskSheet key={`${editOcc.template.id}:${editOcc.date}`} occurrence={editOcc} onClose={() => setEditOcc(null)} />}
       {picking && <MonthPicker value={month} onClose={() => setPicking(false)} onPick={(m) => { setMonth(m); setPicking(false) }} />}
     </div>
   )

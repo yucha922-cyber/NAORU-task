@@ -68,16 +68,16 @@ function Templates() {
         <button className="mb-2 text-xs text-neutral-500" onClick={() => setEdit('new')}>＋ 追加</button>
       </div>
       <div className="card divide-y divide-neutral-100">
-        {list.filter((t) => t.active).map((t) => (
+        {list.filter((t) => t.active && (!t.end_date || t.end_date >= todayStr())).map((t) => (
           <button key={t.id} className="flex w-full items-center justify-between px-4 py-3 text-left" onClick={() => setEdit(t)}>
             <div>
               <div className="text-sm">{t.title}</div>
-              <div className="text-[11px] text-neutral-500">{freqLabel(t)}{t.due_time && ` ${t.due_time}まで`}・{t.assignment_mode === 'everyone' ? '全員' : t.assignment_mode === 'group' ? (t.assignee_ids ?? []).map((id) => app.memberName(id)).join('・') : t.assignee_id ? app.memberName(t.assignee_id) : '誰か1人'}</div>
+              <div className="text-[11px] text-neutral-500">{t.start_date > todayStr() && `${Number(t.start_date.slice(5, 7))}/${Number(t.start_date.slice(8))}から・`}{t.end_date && `${Number(t.end_date.slice(5, 7))}/${Number(t.end_date.slice(8))}まで・`}{freqLabel(t)}{t.due_time && ` ${t.due_time}まで`}・{t.assignment_mode === 'everyone' ? '全員' : t.assignment_mode === 'group' ? (t.assignee_ids ?? []).map((id) => app.memberName(id)).join('・') : t.assignee_id ? app.memberName(t.assignee_id) : '誰か1人'}</div>
             </div>
             <span className="text-neutral-300">›</span>
           </button>
         ))}
-        {!list.some((t) => t.active) && <div className="px-4 py-6 text-center text-sm text-neutral-400">未登録</div>}
+        {!list.some((t) => t.active && (!t.end_date || t.end_date >= todayStr())) && <div className="px-4 py-6 text-center text-sm text-neutral-400">未登録</div>}
       </div>
       <p className="mt-1 px-1 text-[11px] text-neutral-400">アプリを開いた時に今日・明日の分を自動生成します（重複生成なし。未実行日は最大7日分まで自動復旧）</p>
       {edit && <TemplateSheet tpl={edit === 'new' ? undefined : edit} onClose={() => { setEdit(null); load() }} />}
@@ -100,7 +100,7 @@ function TemplateSheet({ tpl, onClose }: { tpl?: TaskTemplate; onClose(): void }
     if (v) return setErr(v)
     try {
       const { ...input } = f
-      delete (input as Partial<TaskTemplate>).id; delete (input as Partial<TaskTemplate>).store_id; delete (input as Partial<TaskTemplate>).last_generated_date
+      delete (input as Partial<TaskTemplate>).id; delete (input as Partial<TaskTemplate>).store_id; delete (input as Partial<TaskTemplate>).last_generated_date; delete (input as Partial<TaskTemplate>).series_id
       await repo.saveTemplate(app.store!.id, { ...input, assignee_ids: f.assignment_mode === 'group' ? f.assignee_ids ?? [] : [], title: f.title.trim(), due_time: f.due_time || null, end_date: f.end_date || null }, tpl?.id)
       await repo.generateRecurring(app.store!.id)
       notifyTemplatesChanged()
