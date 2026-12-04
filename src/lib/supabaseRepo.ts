@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { ServerUnavailableError, type Repo, type SessionUser } from './repo'
+import { addDays } from './dates'
 import type { Activity, CalendarLink, GoogleAccount, Invitation, Member, Role, Store, Task, TaskTemplate } from './types'
 
 const JA: [RegExp, string][] = [
@@ -17,6 +18,7 @@ function check<T>(r: { data: T; error: { message: string } | null } | { data: un
   return r.data as T
 }
 
+const NEED_0009 = '繰り返しタスクの先の回を編集するには、Supabase の SQL Editor で supabase/migrations/0009_recurring_edit.sql を実行してください'
 const hm = (v: string | null | undefined) => (v ? v.slice(0, 5) : null)
 const trimTime = <T extends { due_time: string | null }>(t: T): T => ({ ...t, due_time: hm(t.due_time) })
 /** タスクと全員向けの完了状態を1クエリで取得（0002 未適用のDBでは '*' にフォールバック） */
@@ -158,6 +160,23 @@ export function createSupabaseRepo(url: string, key: string): Repo {
     },
     async generateRecurring(storeId) {
       return check(await sb.rpc('generate_recurring_tasks', { p_store: storeId })) as number
+    },
+    async materializeOccurrence(templateId, date) {
+      const r = await sb.rpc('materialize_occurrence', { p_template: templateId, p_date: date })
+      if (r.error && /materialize_occurrence/i.test(r.error.message)) throw new Error(NEED_0009)
+      return check(r) as string
+    },
+    async splitTemplate(storeId, templateId, from, next) {
+      const old = check(await sb.from('task_templates').select('*').eq('id', templateId).single()) as TaskTemplate
+      if (!old.series_id) throw new Error(NEED_0009)
+      check(await sb.from('task_templates').insert({
+        ...next, store_id: storeId, created_by: await uid(), start_date: from, series_id: old.series_id, last_generated_date: old.last_generated_date,
+      }))
+      check(await sb.from('task_templates').update({ end_date: addDays(from, -1) }).eq('id', templateId))
+    },
+    async listOccurrenceKeys(storeId, from) {
+      return check(await sb.from('tasks').select('template_id, occurrence_date').eq('store_id', storeId)
+        .not('template_id', 'is', null).gte('occurrence_date', from).limit(5000)) as { template_id: string; occurrence_date: string }[]
     },
 
     async listActivity(storeId, limit) {

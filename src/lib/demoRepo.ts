@@ -5,7 +5,7 @@
 import { ServerUnavailableError, type Repo, type SessionUser } from './repo'
 import type { Activity, ActivityAction, CalendarLink, GoogleAccount, Member, Membership, Profile, Role, Store, Task, TaskTemplate } from './types'
 import { addDays, todayStr } from './dates'
-import { pendingOccurrences } from './recurrence'
+import { occursOn, pendingOccurrences } from './recurrence'
 
 interface DB {
   stores: Store[]
@@ -76,7 +76,7 @@ export function createDemoRepo(): Repo {
         const d = JSON.parse(raw) as DB
         // 旧バージョンのデモデータを新しい形式に補完（既存データは保持）
         d.tasks = d.tasks.map((t) => Object.assign({ assignment_mode: 'single', color_id: null, work_date: null, work_start: null, work_end: null, assignees: [] }, t))
-        d.templates = d.templates.map((t) => Object.assign({ assignment_mode: 'single', color_id: null, assignee_ids: [] }, t))
+        d.templates = d.templates.map((t) => Object.assign({ assignment_mode: 'single', color_id: null, assignee_ids: [], series_id: t.id }, t))
         d.gaccounts ??= []
         return d
       }
@@ -114,6 +114,24 @@ export function createDemoRepo(): Repo {
   const markLinks = (taskId: string) => { for (const l of db.links) if (l.task_id === taskId) l.sync_status = 'pending' }
   const notify = () => listeners.forEach((l) => l(user()))
 
+  const seriesOf = (tpl: TaskTemplate) => tpl.series_id ?? tpl.id
+  /** 同じシリーズでその日のタスク（削除済みを含む） */
+  const seriesTask = (tpl: TaskTemplate, d: string) => db.tasks.find((t) => t.occurrence_date === d && t.template_id
+    && seriesOf(db.templates.find((x) => x.id === t.template_id) ?? { id: t.template_id } as TaskTemplate) === seriesOf(tpl))
+  const makeOccurrence = (tpl: TaskTemplate, d: string): Task => {
+    const storeId = tpl.store_id
+    const t: Task = {
+      id: uuid(), store_id: storeId, parent_id: null, title: tpl.title, description: tpl.description, assignee_id: tpl.assignee_id,
+      priority: tpl.priority, category: tpl.category, due_date: d, due_time: tpl.due_time, status: 'open', completed_at: null,
+      completed_by: null, template_id: tpl.id, occurrence_date: d, created_by: me(), created_at: now(), updated_at: now(), deleted_at: null,
+      assignment_mode: tpl.assignment_mode, color_id: tpl.color_id ?? null, work_date: null, work_start: null, work_end: null,
+      assignees: tpl.assignment_mode === 'everyone' ? everyoneRows(storeId)
+        : tpl.assignment_mode === 'group' ? everyoneRows(storeId).filter((a) => (tpl.assignee_ids ?? []).includes(a.user_id)) : [],
+    }
+    if (tpl.assignment_mode !== 'single') t.assignee_id = null
+    db.tasks.push(t)
+    return t
+  }
   const repo: Repo = {
     mode: 'demo',
     async getUser() { return user() },
@@ -252,7 +270,7 @@ export function createDemoRepo(): Repo {
     async saveTemplate(storeId, input, id) {
       if (!isManager(storeId)) throw new Error('権限がありません')
       if (id) Object.assign(db.templates.find((t) => t.id === id)!, input)
-      else db.templates.push({ id: uuid(), store_id: storeId, last_generated_date: null, ...input })
+      else { const id = uuid(); db.templates.push({ id, store_id: storeId, last_generated_date: null, series_id: id, ...input }) }
       save()
     },
     async deleteTemplate(id) {
@@ -267,21 +285,33 @@ export function createDemoRepo(): Repo {
       let n = 0
       for (const tpl of db.templates.filter((t) => t.store_id === storeId && t.active)) {
         for (const d of pendingOccurrences(tpl, today, until)) {
-          if (db.tasks.some((t) => t.template_id === tpl.id && t.occurrence_date === d)) continue // 二重生成防止
-          const t: Task = {
-            id: uuid(), store_id: storeId, parent_id: null, title: tpl.title, description: tpl.description, assignee_id: tpl.assignee_id,
-            priority: tpl.priority, category: tpl.category, due_date: d, due_time: tpl.due_time, status: 'open', completed_at: null,
-            completed_by: null, template_id: tpl.id, occurrence_date: d, created_by: me(), created_at: now(), updated_at: now(), deleted_at: null,
-            assignment_mode: tpl.assignment_mode, color_id: tpl.color_id ?? null, work_date: null, work_start: null, work_end: null,
-            assignees: tpl.assignment_mode === 'everyone' ? everyoneRows(storeId)
-              : tpl.assignment_mode === 'group' ? everyoneRows(storeId).filter((a) => (tpl.assignee_ids ?? []).includes(a.user_id)) : [],
-          }
-          if (tpl.assignment_mode !== 'single') t.assignee_id = null
-          db.tasks.push(t); n++
+          if (seriesTask(tpl, d)) continue // 二重生成防止（分割前の設定の分も含む）
+          makeOccurrence(tpl, d); n++
         }
         if (!tpl.last_generated_date || tpl.last_generated_date < until) tpl.last_generated_date = until
       }
       save(); return n
+    },
+    async materializeOccurrence(templateId, date) {
+      const tpl = db.templates.find((x) => x.id === templateId)
+      if (!tpl || !isManager(tpl.store_id)) throw new Error('権限がありません')
+      const ex = seriesTask(tpl, date)
+      if (ex?.deleted_at) throw new Error('この回は削除されています')
+      if (ex) return ex.id
+      if (!tpl.active || !occursOn(tpl, date)) throw new Error('この日は繰り返しの対象日ではありません')
+      const t = makeOccurrence(tpl, date); save(); return t.id
+    },
+    async splitTemplate(storeId, templateId, from, next) {
+      const old = db.templates.find((x) => x.id === templateId)
+      if (!old || !isManager(storeId)) throw new Error('権限がありません')
+      db.templates.push({ ...next, id: uuid(), store_id: storeId, start_date: from, series_id: seriesOf(old), last_generated_date: old.last_generated_date })
+      old.end_date = addDays(from, -1)
+      save()
+    },
+    async listOccurrenceKeys(storeId, from) {
+      requireMember(storeId)
+      return db.tasks.filter((t) => t.store_id === storeId && t.template_id && t.occurrence_date && t.occurrence_date >= from && canSee(t))
+        .map((t) => ({ template_id: t.template_id!, occurrence_date: t.occurrence_date! }))
     },
 
     async listActivity(storeId, limit) { requireMember(storeId); return db.activity.filter((a) => a.store_id === storeId).slice(0, limit) },

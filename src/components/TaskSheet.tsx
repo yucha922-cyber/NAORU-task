@@ -1,29 +1,46 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useApp } from '../lib/app'
 import { addDays, endOfWeek, todayStr, weekday } from '../lib/dates'
 import { repo } from '../lib/client'
 import { notifyTemplatesChanged } from '../lib/recurrence'
 import { childrenOf } from '../lib/selectors'
-import { CATEGORY_LABEL, PRIORITY_LABEL, WEEKDAY_LABEL, type Category, type Frequency, type Priority, type Task, type TaskInput } from '../lib/types'
+import { applyToTemplate, needsSplit, seriesTasksFrom, seriesTemplates, taskPatch, templateInput, type SeriesFields } from '../lib/series'
+import { CATEGORY_LABEL, PRIORITY_LABEL, WEEKDAY_LABEL, type Category, type Frequency, type Priority, type Task, type TaskInput, type TaskTemplate } from '../lib/types'
 import { ColorPicker, Sheet } from './ui'
 import { AssigneePicker, validateAssignment, type Assignment } from './AssigneePicker'
 
 const f0Mode = (t?: Task) => t?.assignment_mode ?? 'single'
 
 
-/** タスクの追加・編集。task 未指定なら新規、parentId 指定で小項目として追加 */
-export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Task; parentId?: string; defaultDate?: string; onClose(): void }) {
+/** 繰り返しタスクのまだ作成されていない先の回 */
+export interface Occurrence { template: TaskTemplate; date: string }
+
+/** タスクの追加・編集。task 未指定なら新規、parentId 指定で小項目として追加、occurrence 指定で繰り返しの先の回を編集 */
+export function TaskSheet({ task, parentId, defaultDate, occurrence, onClose }: { task?: Task; parentId?: string; defaultDate?: string; occurrence?: Occurrence; onClose(): void }) {
   const app = useApp()
   const parent = app.tasks.find((t) => t.id === (task?.parent_id ?? parentId))
+  const occ = occurrence?.template
   const [f, setF] = useState<TaskInput>(() => task
     ? { title: task.title, description: task.description, assignee_id: task.assignee_id, priority: task.priority, category: task.category, due_date: task.due_date, due_time: task.due_time, parent_id: task.parent_id, assignment_mode: task.assignment_mode, work_date: task.work_date, work_start: task.work_start, work_end: task.work_end, color_id: task.color_id ?? null }
+    : occ ? { title: occ.title, description: occ.description, assignee_id: occ.assignment_mode === 'single' ? occ.assignee_id : null, priority: occ.priority, category: occ.category, due_date: occurrence.date, due_time: occ.due_time, parent_id: null, assignment_mode: occ.assignment_mode, work_date: null, work_start: null, work_end: null, color_id: occ.color_id ?? null }
     : { title: '', description: '', assignee_id: parent?.assignee_id ?? app.user!.id, priority: 'medium', category: 'general', due_date: defaultDate ?? todayStr(), due_time: null, parent_id: parentId ?? null, assignment_mode: 'single', work_date: null, work_start: null, work_end: null, color_id: parent?.color_id ?? null })
   const [subs, setSubs] = useState('')
   // 担当（「メンバーを選ぶ」の場合は複数人）
-  const [assign, setAssign] = useState<Assignment>(() => ({
-    mode: f0Mode(task), assigneeId: task ? task.assignee_id : parent?.assignee_id ?? app.user!.id,
-    groupIds: task?.assignment_mode === 'group' ? task.assignees.map((a) => a.user_id) : parent?.assignment_mode === 'group' ? parent.assignees.map((a) => a.user_id) : [],
-  }))
+  const [assign, setAssign] = useState<Assignment>(() => occ
+    ? { mode: occ.assignment_mode, assigneeId: occ.assignment_mode === 'single' ? occ.assignee_id : null, groupIds: occ.assignee_ids ?? [] }
+    : {
+      mode: f0Mode(task), assigneeId: task ? task.assignee_id : parent?.assignee_id ?? app.user!.id,
+      groupIds: task?.assignment_mode === 'group' ? task.assignees.map((a) => a.user_id) : parent?.assignment_mode === 'group' ? parent.assignees.map((a) => a.user_id) : [],
+    })
+  // 繰り返しタスクの回: 「この回だけ」か「これ以降すべて」に反映するか（院長・管理者のみ）
+  const [templates, setTemplates] = useState<TaskTemplate[] | null>(null)
+  const [scope, setScope] = useState<'one' | 'following'>('one')
+  useEffect(() => {
+    if (app.isManager && app.store && (task?.template_id || occurrence)) repo.listTemplates(app.store.id).then(setTemplates).catch(() => {})
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const seriesTpl = occ ?? (task?.template_id ? templates?.find((x) => x.id === task.template_id) : undefined)
+  const occDate = occurrence?.date ?? task?.occurrence_date ?? null
+  const isEdit = !!task || !!occurrence
   // 繰り返し（新規の大項目のみ・院長/管理者）。設定すると繰り返しタスクとして登録する
   const [repeat, setRepeat] = useState<'none' | Frequency>('none')
   const [weekdays, setWeekdays] = useState<number[]>([])
@@ -31,11 +48,14 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
   const [phase, setPhase] = useState<'idle' | 'saving'>('idle')
   const [err, setErr] = useState<string | null>(null)
   // 不要な項目は折りたたむ（既に値がある場合だけ最初から開く）
-  const [details, setDetails] = useState(() => !!task && !!(task.due_time || task.work_start || task.description || task.category !== 'general' || task.color_id))
+  const [details, setDetails] = useState(() => { const s = task ?? occ; return !!s && !!(s.due_time || task?.work_start || s.description || s.category !== 'general' || s.color_id) })
   const kids = task ? childrenOf(app.tasks, task.id) : []
   const isChild = !!(task?.parent_id ?? parentId)
   const busy = phase === 'saving'
-  const canRepeat = !task && !isChild && app.isManager
+  const canRepeat = !isEdit && !isChild && app.isManager
+  const canSeries = app.isManager && !isChild && !!seriesTpl?.active && !!occDate
+  const following = canSeries && scope === 'following'
+  const occLabel = occDate ? `${Number(occDate.slice(5, 7))}/${Number(occDate.slice(8, 10))}` : ''
   const repeating = canRepeat && repeat !== 'none'
   const startDay = f.due_date || todayStr()
   const repeatSummary = `${Number(startDay.slice(5, 7))}/${Number(startDay.slice(8, 10))}` + (
@@ -70,6 +90,21 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
       }
       const work = f.work_start ? { work_date: f.work_date || f.due_date || today } : { work_date: null, work_start: null, work_end: null }
       const input = { ...f, ...work, title: f.title.trim(), due_date: f.due_date || null, due_time: f.due_time || null }
+      if (following) {
+        await saveFollowing(input)
+        return
+      }
+      if (occurrence) {
+        // 先の回をこの場で作成してから、その回だけ変更する
+        const id = await repo.materializeOccurrence(occurrence.template.id, occurrence.date)
+        await repo.updateTask(id, input)
+        if (assign.mode === 'group') await repo.setAssignees(id, assign.groupIds)
+        notifyTemplatesChanged()
+        await app.reload()
+        app.setToast({ message: '保存しました', tone: 'success' })
+        onClose()
+        return
+      }
       if (task) {
         await app.updateTask(task.id, input)
         if (assign.mode === 'group') { await repo.setAssignees(task.id, assign.groupIds); await app.reload() }
@@ -105,6 +140,59 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
     onClose()
   }
 
+  /** 「これ以降すべて」: 繰り返し設定と、作成済みのこの回以降のタスクをまとめて変更する */
+  async function saveFollowing(input: TaskInput) {
+    const storeId = app.store!.id
+    const tpl = seriesTpl!, from = occDate!
+    const all = templates ?? await repo.listTemplates(storeId)
+    const series = seriesTemplates(all, tpl)
+    const ids = series.map((x) => x.id)
+    const fields: SeriesFields = { ...input, assignee_ids: assign.groupIds }
+    // 日付や作業時間はこの回だけのもの。未作成の回でそれらを変えた場合は先に作成しておく
+    let ownId = task?.id ?? null
+    if (!ownId && (input.due_date !== from || input.work_start)) ownId = await repo.materializeOccurrence(tpl.id, from)
+    // この回より前に未作成の回が残っていれば設定を分割（それらの回は元の内容のまま）
+    const keys = await repo.listOccurrenceKeys(storeId, today)
+    const existing = new Set(keys.filter((k) => ids.includes(k.template_id)).map((k) => k.occurrence_date))
+    if (needsSplit(tpl, from, today, existing)) await repo.splitTemplate(storeId, tpl.id, from, applyToTemplate(tpl, fields))
+    else await repo.saveTemplate(storeId, applyToTemplate(tpl, fields), tpl.id)
+    // 以前に分割した、さらに先の設定にも反映
+    for (const x of series) if (x.id !== tpl.id && x.start_date > from) await repo.saveTemplate(storeId, applyToTemplate(x, fields), x.id)
+    // 作成済みの回（この回以降）
+    for (const t of seriesTasksFrom(app.tasks, ids, from)) {
+      if (t.id === ownId) continue
+      await repo.updateTask(t.id, taskPatch(fields))
+      if (fields.assignment_mode === 'group') await repo.setAssignees(t.id, fields.assignee_ids)
+    }
+    if (ownId) {
+      await repo.updateTask(ownId, input)
+      if (fields.assignment_mode === 'group') await repo.setAssignees(ownId, fields.assignee_ids)
+    }
+    await repo.generateRecurring(storeId)
+    notifyTemplatesChanged()
+    await app.reload()
+    app.setToast({ message: `${occLabel}以降の「${input.title}」をすべて変更しました`, tone: 'success' })
+    onClose()
+  }
+
+  /** 「これ以降すべて」の削除: この回以降を削除して繰り返しを終了する */
+  async function removeFollowing() {
+    const storeId = app.store!.id
+    const tpl = seriesTpl!, from = occDate!
+    const all = templates ?? await repo.listTemplates(storeId)
+    const series = seriesTemplates(all, tpl)
+    for (const x of series) {
+      if (!x.active) continue
+      if (x.start_date >= from) await repo.deleteTemplate(x.id)
+      else if (!x.end_date || x.end_date >= from) await repo.saveTemplate(storeId, { ...templateInput(x), end_date: addDays(from, -1) }, x.id)
+    }
+    for (const t of seriesTasksFrom(app.tasks, series.map((x) => x.id), from)) await repo.deleteTask(t.id)
+    notifyTemplatesChanged()
+    await app.reload()
+    app.setToast({ message: `${occLabel}以降の「${seriesTpl!.title}」を削除しました`, tone: 'success' })
+    onClose()
+  }
+
   async function createSubs(p: Task) {
     for (const title of subs.split('\n').map((s) => s.trim()).filter(Boolean)) {
       const c = await app.createTask({ title, description: '', assignee_id: p.assignee_id, priority: p.priority, category: 'general', due_date: p.due_date, due_time: null, parent_id: p.id, assignment_mode: p.assignment_mode, work_date: null, work_start: null, work_end: null, color_id: p.color_id ?? null })
@@ -120,13 +208,30 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
   }
 
   async function remove() {
+    if (following) {
+      if (!confirm(`${occLabel}以降の回をすべて削除し、この繰り返しを終了しますか？（${occLabel}より前の回は残ります）`)) return
+      setPhase('saving')
+      try { await removeFollowing() } catch (e) { setErr((e as Error).message); setPhase('idle') }
+      return
+    }
+    if (occurrence) {
+      if (!confirm(`${occLabel}の回だけを削除しますか？（ほかの回はそのまま繰り返します）`)) return
+      setPhase('saving')
+      try {
+        await repo.deleteTask(await repo.materializeOccurrence(occurrence.template.id, occurrence.date))
+        notifyTemplatesChanged()
+        await app.reload()
+        app.setToast({ message: '削除しました', tone: 'success' }); onClose()
+      } catch (e) { setErr((e as Error).message); setPhase('idle') }
+      return
+    }
     if (!task || !confirm(kids.length ? `小項目${kids.length}件も含めて削除しますか？（操作履歴は残ります）` : 'このタスクを削除しますか？（操作履歴は残ります）')) return
     setPhase('saving')
     try { await app.deleteTask(task.id); app.setToast({ message: '削除しました', tone: 'success' }); onClose() } catch (e) { setErr((e as Error).message); setPhase('idle') }
   }
 
   return (
-    <Sheet title={task ? 'タスクを編集' : parent ? `小項目を追加（${parent.title}）` : 'タスクを追加'} onClose={onClose}>
+    <Sheet title={isEdit ? 'タスクを編集' : parent ? `小項目を追加（${parent.title}）` : 'タスクを追加'} onClose={onClose}>
       <div className="space-y-4" onClick={(e) => e.stopPropagation()}>
         <div>
           <label className="label">タスク名</label>
@@ -188,8 +293,8 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
             )}
             {repeating && (
               <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
-                {repeatSummary}から繰り返します。各回のタスクは前日に自動で作られます（Googleカレンダーにもその時点で反映）。
-                作業時間・小項目は繰り返しでは使えません。変更・停止は「設定」→「繰り返しタスク」から。
+                {repeatSummary}から繰り返します。先の回もすぐカレンダーに表示され、タップして「この回だけ」「これ以降すべて」を選んで変更できます（Googleカレンダーには前日に反映）。
+                作業時間・小項目は繰り返しでは使えません。
               </p>
             )}
           </div>
@@ -237,7 +342,7 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
           </div>
         )}
 
-        {!isChild && !repeating && (
+        {!isChild && !repeating && !occurrence && (
           <div className="rounded-2xl bg-neutral-50 p-3">
             <div className="label">小項目{task ? `（${kids.filter((k) => k.status === 'done').length}/${kids.length} 完了）` : '（任意・進捗率を自動計算）'}</div>
             {kids.map((k) => (
@@ -252,10 +357,27 @@ export function TaskSheet({ task, parentId, defaultDate, onClose }: { task?: Tas
           </div>
         )}
 
+        {canSeries && (
+          <div className="rounded-2xl bg-neutral-50 p-3">
+            <div className="label">↻ 繰り返しタスクの変更範囲</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {([['one', 'この回だけ'], ['following', 'これ以降すべて']] as const).map(([v, l]) => (
+                <button key={v} type="button" onClick={() => setScope(v)}
+                  className={`h-10 rounded-xl border text-sm ${scope === v ? 'border-ink bg-ink text-white' : 'border-neutral-200 bg-white'}`}>{l}</button>
+              ))}
+            </div>
+            <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
+              {following
+                ? `${occLabel}以降のすべての回に、名前・担当・優先度・締切時刻・色・種類・メモの変更を反映します（日付・作業時間はこの回だけ）。削除すると${occLabel}以降の回がなくなり、繰り返しを終了します。`
+                : `${occLabel}の回だけを変更・削除します。ほかの回はそのままです。`}
+            </p>
+          </div>
+        )}
+
         {err && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{err}</p>}
         <div className="sticky bottom-0 -mx-1 flex gap-2 bg-white px-1 pt-1">
-          {task && <button className="btn-danger" disabled={busy} onClick={remove}>削除</button>}
-          <button className="btn-primary flex-1" disabled={busy} onClick={submit}>{busy ? '保存中…' : task ? '保存' : repeating ? '繰り返しで追加' : '追加'}</button>
+          {isEdit && <button className="btn-danger" disabled={busy} onClick={remove}>削除</button>}
+          <button className="btn-primary flex-1" disabled={busy} onClick={submit}>{busy ? '保存中…' : isEdit ? '保存' : repeating ? '繰り返しで追加' : '追加'}</button>
         </div>
       </div>
     </Sheet>

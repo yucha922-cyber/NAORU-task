@@ -100,9 +100,11 @@ export interface TaskTemplate {
   color_id: string | null
   /** group のときのメンバー */
   assignee_ids: string[]
+  /** 途中で分割した繰り返し設定どうしをつなぐID（最初の設定のID。0009 適用前は未定義） */
+  series_id?: string
 }
 
-export type TemplateInput = Omit<TaskTemplate, 'id' | 'store_id' | 'last_generated_date'>
+export type TemplateInput = Omit<TaskTemplate, 'id' | 'store_id' | 'last_generated_date' | 'series_id'>
 
 export type ActivityAction = 'create' | 'update' | 'complete' | 'reopen' | 'delete'
 
